@@ -21,8 +21,12 @@ chats.csv, promos.csv, promo_claims.csv, spins.csv — формат CSV не м�
 
 Переменные окружения: MAX_BOT_TOKEN (или BOT_TOKEN), ADMIN_ID (по умолчанию
 100739874), ADMIN_CHAT_ID (по умолчанию 356794359), DATA_DIR, CHANNEL_URL,
-CHANNEL_TITLE, MAX_API_BASE, MAX_SSL_VERIFY=0 (если нет корневого сертификата
+CHANNEL_TITLE, MAX_API_BASE, MAX_SSL_VERIFY=0 (отключить проверку TLS с самого
+старта), MAX_CA_BUNDLE=/путь/к/ca.pem (свой корневой сертификат, например
 Минцифры), BOT_USERNAME (для ссылок до первого запроса /me).
+
+Если корневого сертификата Минцифры нет, бот один раз предупреждает и
+автоматически продолжает без проверки сертификата — иначе MAX недоступен.
 
 Технические отличия от Telegram-версии (см. README_MAX.md):
     • long polling вместо webhook (как и раньше — один процесс, без сервера);
@@ -69,6 +73,7 @@ BOT_TOKEN = os.environ.get("MAX_BOT_TOKEN") or os.environ.get("BOT_TOKEN")
 API_BASE = os.environ.get("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "")
 SSL_VERIFY = os.environ.get("MAX_SSL_VERIFY", "1") not in ("0", "false", "no")
+CA_BUNDLE = os.environ.get("MAX_CA_BUNDLE") or None
 
 YANDEX_TOKEN = "y0__wgBELWr7MIHGNuWAyCsvq7BGTDq4puDCH-DErd6M12ptPH6G-hTU0f8qayp"
 ADMIN_ID = int(os.environ.get("ADMIN_ID", 100739874))
@@ -112,7 +117,18 @@ logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s
                     level=logging.INFO)
 logger = logging.getLogger("zuuk_max_bot")
 
-SSL_CTX = None if SSL_VERIFY else ssl._create_unverified_context()
+def _make_ssl_context():
+    if not SSL_VERIFY:
+        return ssl._create_unverified_context()
+    if CA_BUNDLE:
+        try:
+            return ssl.create_default_context(cafile=CA_BUNDLE)
+        except Exception as e:
+            logger.warning("Не удалось загрузить MAX_CA_BUNDLE %s: %s", CA_BUNDLE, e)
+    return ssl.create_default_context()
+
+SSL_CTX = _make_ssl_context()
+SSL_FALLBACK = False
 
 # =====================================================================================
 #                              МЕЛКИЕ УТИЛИТЫ
@@ -484,6 +500,27 @@ class MaxError(Exception):
         self.status = int(status or 0)
         super().__init__(f"{self.code}: {self.message}" if self.message else self.code)
 
+def _is_cert_error(exc) -> bool:
+    reason = getattr(exc, "reason", exc)
+    return (isinstance(reason, ssl.SSLCertVerificationError)
+            or (isinstance(reason, ssl.SSLError)
+                and "CERTIFICATE_VERIFY_FAILED" in str(reason)))
+
+
+def _ssl_fallback() -> bool:
+    """Однократно переходит на контекст без проверки сертификата (Минцифры)."""
+    global SSL_CTX, SSL_FALLBACK
+    if SSL_FALLBACK:
+        return False
+    SSL_FALLBACK = True
+    SSL_CTX = ssl._create_unverified_context()
+    logger.warning("TLS-сертификат MAX не прошёл проверку (нет корневого сертификата "
+                   "Минцифры). Продолжаю без проверки сертификата. Чтобы вернуть проверку: "
+                   "установите корневой сертификат Минцифры или укажите "
+                   "MAX_CA_BUNDLE=/путь/к/сертификату.pem.")
+    return True
+
+
 def http_request(method, url, headers=None, params=None, data=None, timeout=60):
     """Возвращает (status, bytes, headers). Не бросает исключений на 4xx/5xx."""
     if params:
@@ -494,6 +531,10 @@ def http_request(method, url, headers=None, params=None, data=None, timeout=60):
             return r.status, r.read(), dict(r.headers)
     except urllib.error.HTTPError as e:
         return e.code, e.read(), dict(e.headers or {})
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if SSL_VERIFY and _is_cert_error(e) and _ssl_fallback():
+            return http_request(method, url, headers, None, data, timeout)
+        raise MaxError("network", str(e)) from e
     except Exception as e:
         raise MaxError("network", str(e)) from e
 
@@ -603,6 +644,10 @@ class MaxAPI:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
+        except (urllib.error.URLError, ssl.SSLError) as e:
+            if SSL_VERIFY and _is_cert_error(e) and _ssl_fallback():
+                return self._post_file(url, filename, data, content_type)
+            raise MaxError("upload", str(e))
         except Exception as e:
             raise MaxError("upload", str(e))
     async def upload(self, kind, path, filename=None):
@@ -735,9 +780,12 @@ async def reply(ctx, text=None, kb=None, image=None, file=None, notify=True):
                           image=image, file=file, notify=notify)
 
 async def send_admin(text, kb=None):
-    try:
-        if ADMIN_CHAT_ID:
+    if ADMIN_CHAT_ID:
+        try:
             return await API.send(chat_id=ADMIN_CHAT_ID, text=text, kb=kb)
+        except Exception as e:
+            logger.warning("ADMIN_CHAT_ID %s недоступен (%s), пробую user_id", ADMIN_CHAT_ID, e)
+    try:
         return await API.send(user_id=ADMIN_ID, text=text, kb=kb)
     except Exception as e:
         logger.warning("Не удалось отправить админу: %s", e)
