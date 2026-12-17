@@ -30,8 +30,9 @@ CHANNEL_TITLE, MAX_API_BASE, MAX_SSL_VERIFY=0 (отключить проверк
 
 Технические отличия от Telegram-версии (см. README_MAX.md):
     • long polling вместо webhook (как и раньше — один процесс, без сервера);
-    • кнопки «Поделиться» и «Добавить в группу» используют ссылки/копирование
-      MAX: диплинк https://max.ru/<ник>?start=..., отдельного startgroup нет;
+    • в личке /start показывает инструкцию, как добавить бота в группу
+      (отдельного startgroup в MAX нет);
+    • под каждым ответом игроку — inline-кнопки /bugs, /spin, /help;
     • упоминания оформлены жирным именем: в MAX нет tg://-упоминаний.
 """
 
@@ -757,6 +758,46 @@ def btn_copy(text, payload):
 def kb_rows(rows):
     return {"type": "inline_keyboard", "payload": {"buttons": rows}}
 
+# --- Кнопки игрока под сообщениями (администратору не показываем) -------------------
+# В MAX нет постоянной клавиатуры под полем ввода, поэтому быстрые команды
+# добавляются inline-кнопками к каждому ответу бота обычному игроку.
+PLAYER_QUICK = (
+    ("🐞 /bugs", "cmd:bugs"),
+    ("🎡 /spin", "cmd:spin"),
+    ("📜 /help", "cmd:help"),
+)
+
+def player_quick_rows():
+    """Одна строка с тремя основными командами игрока."""
+    return [[btn_cb(text, payload) for text, payload in PLAYER_QUICK]]
+
+def player_help_rows():
+    """Все команды, доступные обычному игроку."""
+    return [
+        [btn_cb("🐞 /bugs", "cmd:bugs"),
+         btn_cb("🎡 /spin", "cmd:spin"),
+         btn_cb("📜 /help", "cmd:help")],
+        [btn_cb("🎁 /promo", "cmd:promo"),
+         btn_cb("🔗 /ref", "cmd:ref")],
+        [btn_cb("👤 /profile", "cmd:profile"),
+         btn_cb("🏆 /top", "cmd:top")],
+    ]
+
+def player_quick_kb():
+    return kb_rows(player_quick_rows())
+
+def merge_kb(kb, rows):
+    """Добавляет строки к существующей клавиатуре, не дублируя команды."""
+    merged = [[dict(b) for b in row]
+              for row in ((kb or {}).get("payload") or {}).get("buttons") or []]
+    used = {b.get("payload") for row in merged for b in row if b.get("payload")}
+    for row in rows:
+        extra = [b for b in row if b.get("payload") not in used]
+        if extra:
+            merged.append(extra)
+            used.update(b.get("payload") for b in extra)
+    return kb_rows(merged) if merged else None
+
 def bot_link(payload=""):
     name = API.username or BOT_USERNAME or "bot"
     base = f"https://max.ru/{name}"
@@ -776,6 +817,9 @@ def spawn(coro):
     return task
 
 async def reply(ctx, text=None, kb=None, image=None, file=None, notify=True):
+    # Обычному игроку под каждым ответом показываем быстрые команды.
+    if not ctx.is_admin:
+        kb = merge_kb(kb, player_quick_rows())
     return await API.send(chat_id=ctx.chat_id, text=text, kb=kb,
                           image=image, file=file, notify=notify)
 
@@ -1536,23 +1580,38 @@ async def cmd_start(ctx):
                             f"⚡ У <b>всей группы</b> сброшен кулдаун!"
                         )
                         try:
-                            await API.send(chat_id=target_chat_id, text=msg)
+                            await API.send(chat_id=target_chat_id, text=msg,
+                                           kb=player_quick_kb())
                         except Exception:
                             pass
                     await reply(
                         ctx,
                         f"👋 Привет, {esc(ctx.first_name)}!\n\nТы перешёл по приглашению!\n"
-                        f"Добавь меня в свою группу и начинай ловить жуков: /bugs")
+                        f"Добавь меня в свою группу и начинай ловить жуков: /bugs\n\n"
+                        "📌 В группе: «Участники» → «Добавить участников» → выбери меня → "
+                        "дай права администратора («Читать все сообщения» и «Писать»).")
                     log_event(ctx.user_id, ctx.chat_id, "start", "ref")
                     return
     log_event(ctx.user_id, ctx.chat_id, "start", "ref" if payload else "direct")
     if ctx.is_dm:
-        text = (f"Привет! Я <b>Жук-Бот</b> — бот для чатов.\n"
-                f"Смысл бота: раз в {COOLDOWN_HOURS} часов игрок может прописать /bugs "
-                f"и получить случайного жука.\n\n"
-                f"Вопросы: /help")
-        kb = kb_rows([[btn_link("➕ Добавить в чат", bot_link())]])
-        await reply(ctx, text, kb)
+        nick = API.username or BOT_USERNAME
+        nick_line = (f"Найдите меня по нику <b>@{esc(nick)}</b>.\n"
+                     if nick else "Найдите меня по названию «Жук-Бот».\n")
+        text = (
+            f"Привет! Я <b>Жук-Бот</b> — бот для чатов.\n"
+            f"Смысл бота: раз в {COOLDOWN_HOURS} часов игрок может прописать /bugs "
+            f"и получить случайного жука.\n\n"
+            "📌 <b>Как добавить меня в группу:</b>\n"
+            "1. Откройте нужную группу в MAX.\n"
+            "2. Нажмите «Участники» → «Добавить участников» (или «+»).\n"
+            f"3. {nick_line}"
+            "4. Назначьте меня <b>администратором</b> и включите права "
+            "«Читать все сообщения» и «Писать».\n\n"
+            "⚠️ Без прав администратора MAX не передаёт боту сообщения из группы, "
+            "поэтому /bugs и /spin работать не будут.\n\n"
+            "Вопросы: /help"
+        )
+        await reply(ctx, text)
     elif ctx.is_group:
         await ensure_chat(ctx.chat_id, ctx.chat_type, user_id=ctx.user_id)
         await reply(ctx, f"👋 Привет, {esc(ctx.first_name)}! Напиши /bugs!")
@@ -1618,6 +1677,7 @@ async def cmd_ref(ctx):
 
 async def cmd_profile(ctx):
     if not ctx.is_group:
+        await reply(ctx, "👤 Профиль доступен в группе — напиши /profile там, где есть бот.")
         return
     users = load_users()
     user_row = (users[(users["user_id"] == ctx.user_id) & (users["chat_id"] == ctx.chat_id)]
@@ -1655,6 +1715,7 @@ def _medal(i):
 
 async def cmd_top(ctx):
     if not ctx.is_group:
+        await reply(ctx, "🏆 Топ считается по группе — напиши /top в чате с ботом.")
         return
     board = _leaderboard(load_users(), ctx.chat_id, 10)
     if not board:
@@ -1668,14 +1729,16 @@ async def cmd_help(ctx):
     text = (
         "🐞 <b>Охота на жуков — Справка</b>\n\n"
         "📜 <b>Доступные команды:</b>\n"
-        "• /bugs — Поймать жука (раз в 12 часов)\n"
-        "• /spin — Прокрутка: 1 раз в 12 ч на группу, шанс 15% сбросить кулдаун всей группе\n"
+        f"• /bugs — Поймать жука (раз в {COOLDOWN_HOURS} часов, только в группе)\n"
+        f"• /spin — Прокрутка: 1 раз в {SPIN_COOLDOWN_HOURS} ч на группу, "
+        f"шанс {int(SPIN_RESET_CHANCE * 100)}% сбросить кулдаун всей группе\n"
         "• /promo КОД — Ввести промокод из розыгрыша (в личке с ботом)\n"
         "• /ref — Реферальная ссылка (+3 жука)\n"
         "• /profile — Моя коллекция\n"
         "• /top — Топ игроков группы\n"
-        "• /help — Помощь")
-    await reply(ctx, text)
+        "• /help — Помощь\n\n"
+        "👇 Нажми кнопку с нужной командой — она выполнится сразу.")
+    await reply(ctx, text, kb_rows(player_help_rows()))
 
 async def cmd_adminhelp(ctx):
     text = (
@@ -2471,7 +2534,8 @@ def _broadcast_text(amount: int) -> str:
 async def _send_promo_broadcast(code: str, amount: int):
     chat_ids = all_chat_ids()
     ok, failed = 0, 0
-    kb = kb_rows([[btn_link("📢 За кодом в канал", CHANNEL_URL)]])
+    kb = merge_kb(kb_rows([[btn_link("📢 За кодом в канал", CHANNEL_URL)]]),
+                  player_quick_rows())
     for cid in chat_ids:
         try:
             await API.send(chat_id=cid, text=_broadcast_text(amount), kb=kb)
@@ -2665,7 +2729,8 @@ async def handle_promo_claim(ctx, code: str):
     sent_to_group = False
     image_path = get_bug_image_path(bug_name)
     try:
-        await API.send(chat_id=chat_id, text=caption, image=image_path)
+        await API.send(chat_id=chat_id, text=caption, image=image_path,
+                       kb=player_quick_kb())
         sent_to_group = True
     except Exception as e:
         logger.warning("Не удалось отправить карточку в чат %s: %s", chat_id, e)
@@ -2811,8 +2876,10 @@ async def cmd_an(ctx):
                 await API.send(chat_id=chat_id, forward_mid=mid, notify=False)
             except MaxError:
                 await API.send(chat_id=chat_id, text=body.get("text") or "📢",
-                               attachments=_reusable_attachments(body), notify=False)
-            await API.send(chat_id=chat_id, text=ad_postfix, notify=False)
+                               attachments=_reusable_attachments(body), notify=False,
+                               kb=player_quick_kb())
+            await API.send(chat_id=chat_id, text=ad_postfix, notify=False,
+                           kb=player_quick_kb())
             success += 1
             await asyncio.sleep(0.1)
         except Exception:
@@ -2889,7 +2956,8 @@ async def on_bot_added(u):
         try:
             await API.send(chat_id=chat_id,
                            text="👋 Привет! Я готов к работе. Напиши /bugs, "
-                                "чтобы начать ловить жуков!")
+                                "чтобы начать ловить жуков!",
+                           kb=player_quick_kb())
         except Exception:
             pass
 
@@ -2910,7 +2978,8 @@ async def on_user_added(u):
     try:
         await API.send(chat_id=chat_id,
                        text="👋 Привет! Я готов к работе. Напиши /bugs, "
-                            "чтобы начать ловить жуков!")
+                            "чтобы начать ловить жуков!",
+                       kb=player_quick_kb())
     except Exception:
         pass
 
@@ -2994,6 +3063,20 @@ async def handle_callback(u):
               username=user.get("username") or "",
               mid=((m.get("body") or {}).get("mid") or ""),
               callback_id=str(cb.get("callback_id") or ""), data=data, is_callback=True)
+    # Быстрые кнопки с командами игрока доступны всем, не только администратору.
+    if data.startswith("cmd:"):
+        name = data[4:].strip().lower()
+        await API.answer(ctx.callback_id)
+        if ctx.chat_type == "channel":
+            return
+        fn = COMMANDS.get(name) if name != "start" else None
+        if fn is None:
+            return
+        ctx.args = []
+        if ctx.is_group:
+            await ensure_chat(ctx.chat_id, ctx.chat_type, user_id=ctx.user_id)
+        await fn(ctx)
+        return
     fn = CALLBACKS.get(data)
     if fn is None and (data.startswith("promo_bc:") or data.startswith("promo_no:")):
         fn = cb_promo_broadcast
